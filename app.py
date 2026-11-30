@@ -190,11 +190,14 @@ TITLE_SIMILARITY_THRESHOLD = 0.85
 # 不设上限的话入库量一涨，单轮耗时跟着涨（见 idx_articles_update_sort 索引）。
 TITLE_DEDUPE_WINDOW = "1 hour"
 TITLE_DEDUPE_POOL_LIMIT = 300
-# 跨站「标题完全相同」单独一层，窗口拉长到 12 小时（见 _load_cross_site_exact_titles）。
-# 只用 1 小时窗口治不住跨站转发：爱猴列表页回溯约 10 小时，重复条目总能在
-# 掉出列表页之前熬到窗口过期，然后当成新文章入库并再推一遍（11-24 实测：
-# 09:04 线报酷入库，同一条爱猴帖 09:06~10:04 每轮被判重丢掉，10:08 冒出来）。
+# 「标题相似」长窗口层：12 小时内、全站、相似度 ≥0.8 就判重（见
+# _load_cross_site_exact_titles）。只用 1 小时窗口治不住源站自己换马甲
+# 重发（爱猴列表页回溯约 10 小时，重复条目总能在掉出列表页前熬到窗口
+# 过期再入库；同站/跨站变体标题相似度常卡在 0.75~0.85，0.85 的 1 小时池
+# 拦不住）。降到 0.8 是为了抓住这类变体（用户拍板接受编号系列如
+# 省钱卡4/5 在 12 小时内被误判的代价）。
 CROSS_SITE_EXACT_WINDOW = "12 hours"
+CROSS_SITE_SIMILARITY_THRESHOLD = 0.8
 # 「短的完整包含在长的里就算重」：只对长度差 > 8、本来会被直接跳过的配对生效，
 # 且短的一方至少这么多归一化字符，否则「工行」这类两字短标题会被误吞进任何长标题。
 TITLE_CONTAINMENT_MIN_LEN = 8
@@ -2191,28 +2194,25 @@ def find_duplicate_title(norm_title, norm_titles, threshold=TITLE_SIMILARITY_THR
     return None, None
 
 def _load_cross_site_exact_titles(conn):
-    """跨站精确判重的回看池：归一化标题 -> 站点。
+    """长窗口标题判重池：归一化标题集合（全站，不分站点）。
 
     范围：近 CROSS_SITE_EXACT_WINDOW 内的全部抓取文章（与 1 小时池同一口径，
     不排除置顶/精选）。
-    用途：候选标题归一化后若与此池中「另一站点」的标题完全相等，
-    说明是跨站转发同一条线报 —— 不入库不推送，永久压掉（只要它在
-    对方入库 12 小时内出现，而列表页回溯一般到不了 12 小时）。
-    只做「完全相等」，不做相似度：编号系列（省钱卡4/省钱卡5）这类
-    相邻编号的真新线报不会被误吞。
+    用途：候选标题与此池中任一标题按 find_duplicate_title 命中（完全相等，
+    或长度差 ≤8 时相似度 ≥ CROSS_SITE_SIMILARITY_THRESHOLD），说明是同一
+    条线报换马甲/转发重发 —— 不入库不推送，12 小时内压掉。
+    全站而非跨站：源站自己也会发变体（11-30 实测「红包2000份」4 分钟进
+    3 条，相似度 0.79~0.85，同属线报酷），只做跨站拦不住这类。
     """
     rows = conn.execute(
         "SELECT title, site_source FROM articles "
         f"WHERE updated_at > (now() - interval '{CROSS_SITE_EXACT_WINDOW}')"
     ).fetchall()
-    pool = {}
+    pool = set()
     for row in rows:
         norm = normalize_title(row["title"] or "")
-        if not norm:
-            continue
-        # 同一归一化标题多站都发过时，记下全部站点；候选只有与池中所有
-        # 站点都不同才放行（等于「和谁都不算同站」才入库）。
-        pool.setdefault(norm, set()).add(row["site_source"])
+        if norm:
+            pool.add(norm)
     return pool
 
 
@@ -2836,9 +2836,9 @@ def scrape_all_sites():
                 f"WHERE updated_at > (now() - interval '{TITLE_DEDUPE_WINDOW}') "
                 f"ORDER BY updated_at DESC, id DESC LIMIT {int(TITLE_DEDUPE_POOL_LIMIT)}"
             ).fetchall()
-            # 跨站精确判重池（12 小时）：候选与「另一站点」已入库的同题文章相遇
-            # 时，不再等到 1 小时窗口过期冒出来，直接压掉（不入库不推送）。
-            # 需要站点来源，所以单独一池；只做完全相等，不碰相似度。
+            # 长窗口标题判重池（12 小时、全站、相似度 ≥0.8）：候选与池内
+            # 任一标题按 find_duplicate_title 命中即压，不再等 1 小时窗口
+            # 过期冒出来（不入库不推送）。全站口径：源站自己换马甲重发也拦。
             cross_site_exact = _load_cross_site_exact_titles(conn)
             # 判重命中不能静默丢：记下「被判掉的标题 + 凭什么判的 + 撞上库里哪条」，
             # 跑几天核对有没有误吞真线报。只打日志，不建表。
@@ -2947,13 +2947,14 @@ def scrape_all_sites():
                             dup_matched, dup_rule = find_duplicate_title(norm_title, recent_norm_titles)
                             dup_pool = "近1小时已入库" if dup_matched is not None else None
                         if dup_matched is None:
-                            # 跨站精确层：归一化标题与另一站点的已入库文章完全相等
-                            # → 跨站转发，12 小时内永久压掉（不入库不推送）。
-                            other_sites = cross_site_exact.get(norm_title)
-                            if other_sites and skey not in other_sites:
-                                dup_matched = norm_title
-                                dup_rule = f"跨站标题完全相同（近{CROSS_SITE_EXACT_WINDOW}，来源 {'、'.join(sorted(other_sites))}）"
-                                dup_pool = "跨站12小时池"
+                            # 长窗口模糊层：12 小时内、全站，标题按
+                            # find_duplicate_title（含相似度 ≥0.8）命中即压。
+                            dup_matched, dup_rule = find_duplicate_title(
+                                norm_title, cross_site_exact,
+                                threshold=CROSS_SITE_SIMILARITY_THRESHOLD,
+                            )
+                            if dup_matched is not None:
+                                dup_pool = "12小时池"
                         if dup_matched is not None:
                             dup_label = run_title_by_norm.get(dup_matched) or recent_title_by_norm.get(dup_matched) or dup_matched
                             _log_dedupe("title", item["title"], f"{dup_rule}（{dup_pool}）", dup_label)
