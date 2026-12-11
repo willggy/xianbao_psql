@@ -1762,7 +1762,11 @@ def api_rule():
         if action == 'add' and kw:
             conn.execute(
                 "INSERT INTO config_rules (rule_type, keyword, match_scope, alert_group) VALUES (%s, %s, %s, %s) "
-                "ON CONFLICT (keyword, match_scope) DO UPDATE SET alert_group = COALESCE(NULLIF(EXCLUDED.alert_group, ''), config_rules.alert_group)",
+                "ON CONFLICT (keyword, match_scope) DO UPDATE SET"
+                " rule_type = EXCLUDED.rule_type,"
+                " alert_group = CASE WHEN EXCLUDED.rule_type = 'alert'"
+                " THEN COALESCE(NULLIF(EXCLUDED.alert_group, ''), config_rules.alert_group)"
+                " ELSE NULL END",
                 (rtype, kw, scope, alert_group if rtype == "alert" else None),
             )
         elif action == 'delete' and rid:
